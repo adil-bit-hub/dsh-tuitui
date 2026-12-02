@@ -49,6 +49,8 @@ export class TuituiRuntime {
   #ensureMemberPreset;
   #questions;
   #ackEmoji;
+  #progressEnabled;
+  #progressIntervalMs;
   #status = createTuituiRuntimeStatus();
   #client = null;
   #bridge = null;
@@ -71,6 +73,8 @@ export class TuituiRuntime {
     ensureMemberPreset,
     questions = null,
     ackEmoji = '收到',
+    progressEnabled = true,
+    progressIntervalMs = undefined,
     createClient = (appId, appSecret) => new TuituiBotClient(appId, appSecret),
   }) {
     if (!config || !appSecret || !harness || !state) {
@@ -91,6 +95,8 @@ export class TuituiRuntime {
     this.#ensureMemberPreset = ensureMemberPreset;
     this.#questions = questions;
     this.#ackEmoji = ackEmoji;
+    this.#progressEnabled = progressEnabled !== false;
+    this.#progressIntervalMs = progressIntervalMs;
     this.#createClient = createClient;
   }
 
@@ -122,7 +128,23 @@ export class TuituiRuntime {
     this.#client = client;
     this.#bridge = new TuituiHarnessBridge({
       bot: {
-        sendText: (target, text) => client.im.sendText({ to: target, text }).then(() => undefined),
+        // 发送接口把消息 id 放在 msgid 或 msgids[0].msgid（与 SDK 内部
+        // sendInteractive 的归一化一致）。统一归一化后返回，进度播报
+        // 才能拿到 id 做原地改写；否则会退化成刷屏发新消息。
+        sendText: async (target, text) => {
+          const response = await client.im.sendText({ to: target, text });
+          const messageId = response?.msgid ?? response?.msgids?.[0]?.msgid;
+          return messageId ? { ...response, messageId } : response;
+        },
+        // 原地改写已发送的消息（进度刷新用），静默更新不重复推送通知。
+        editText: typeof client.im.modifyText === 'function'
+          ? (target, messageId, text) => client.im.modifyText({
+            to: target,
+            messageId,
+            text,
+            withoutPush: true,
+          })
+          : undefined,
         // 收到用户消息后挂一个「收到」表情；SDK 用 emoji_reaction 修改消息。
         react: (target, messageId, emoji) => client.im
           .emojiReaction({ to: target, messageId, emoji })
@@ -142,6 +164,8 @@ export class TuituiRuntime {
       questions: this.#questions,
       ackEmoji: this.#ackEmoji,
       botId: this.#config.botId,
+      progressEnabled: this.#progressEnabled,
+      progressIntervalMs: this.#progressIntervalMs,
     });
 
     let readyResolve;

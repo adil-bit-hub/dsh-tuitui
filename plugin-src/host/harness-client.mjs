@@ -10,6 +10,17 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * 推推只需要最终答复，所以这里基于持久事件跟踪一轮对话的结束。
  */
 
+/**
+ * 会向推推播报「阶段变化」的事件类型 → 人话文案。
+ * 其余类型（如逐 token 的流事件）不播报，避免刷屏。
+ */
+const PHASE_LABELS = new Map([
+  ['plan/update', '更新执行计划'],
+  ['todo/update', '更新任务清单'],
+  ['compaction/start', '压缩上下文'],
+  ['compaction/end', '上下文压缩完成'],
+]);
+
 function assistantMessageText(event) {
   return (event?.data?.message?.content ?? [])
     .filter((part) => part.type === 'text' && typeof part.text === 'string')
@@ -85,8 +96,14 @@ export class HarnessReplyTracker {
       return null;
     }
 
-    if (event.type === 'tool/call') return { type: 'tool', name: event.data?.name ?? '工具' };
-    if (event.type === 'tool/result') return { type: 'status', text: '正在整理结果…' };
+    if (event.type === 'tool/call') {
+      return { type: 'tool', name: event.data?.name ?? event.data?.tool ?? '工具' };
+    }
+    if (event.type === 'tool/result') return { type: 'tool-done', name: event.data?.name ?? '' };
+    if (event.type === 'user/message') return null;
+    // 其余阶段事件（如压缩、计划更新等）作为「阶段变化」播报出去。
+    const phaseLabel = PHASE_LABELS.get(event.type);
+    if (phaseLabel) return { type: 'phase', text: phaseLabel };
     return null;
   }
 }
@@ -178,6 +195,21 @@ export class HarnessClient {
       return value !== null && value !== undefined;
     } catch (error) {
       if (error?.code === 'session/not-found') return false;
+      throw normalizeError(error);
+    }
+  }
+
+  /**
+   * 取消会话里正在进行的一轮（用户 /stop 或任务超时时调用）。
+   * 只中止当前活跃 turn，不清空待处理的 inbox。
+   * @returns {Promise<boolean>} 是否成功向 Harness 递交了取消请求。
+   */
+  async cancel(sessionId) {
+    if (typeof this.#sessionController.cancel !== 'function') return false;
+    try {
+      await this.#sessionController.cancel({ sessionId });
+      return true;
+    } catch (error) {
       throw normalizeError(error);
     }
   }

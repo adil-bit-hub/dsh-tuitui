@@ -169,6 +169,8 @@ export async function apply(ctx, config = {}) {
       ensureMemberPreset,
       questions,
       ackEmoji: config.ackEmoji ?? '收到',
+      progressEnabled: config.progressEnabled ?? true,
+      progressIntervalMs: config.progressIntervalMs ?? 5_000,
     }),
     deleteState: async ({ botId }) => {
       const state = stateStores.get(botId);

@@ -5,10 +5,32 @@ import {
   senderDisplayName,
   senderRole,
 } from './policy.mjs';
+import { DEFAULT_PROGRESS_INTERVAL_MS, TuituiProgressReporter } from './progress.mjs';
 import { runShellCommand } from './shell.mjs';
 
 function cleanText(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+/** 任务超时的错误标识：由火线看门狗抛出，用于回一句可读的终态。 */
+function timeoutError(timeoutMs) {
+  const error = new Error(`任务执行超时（${Math.round(timeoutMs / 1_000)} 秒）`);
+  error.code = 'tuitui-timeout';
+  return error;
+}
+
+/** 任务被 /stop 中止的错误标识。 */
+function cancelledError() {
+  const error = new Error('任务已被用户中止');
+  error.code = 'tuitui-cancelled';
+  return error;
+}
+
+/** 判断错误是否属于「被中止」一类（含 Harness 自身的取消码）。 */
+function cancelledHint(error) {
+  const code = cleanText(error?.code);
+  if (code === 'tuitui-cancelled' || code === 'aborted' || code === 'ASK_ABORTED') return true;
+  return /\bcancel+ed?\b|aborted|被中止|已中止/i.test(cleanText(error?.message));
 }
 
 export function createTuituiBridgeStatus() {
@@ -31,6 +53,8 @@ const SHELL_COMMAND_PATTERN = /^\s*\/(?:shell|exec|run)\s+([\s\S]+)$/i;
 const SHELL_COMMAND_BARE = /^\s*\/(?:shell|exec|run)\s*$/i;
 /** 等待提问回答期间仍可安全执行的会话指令：会先取消提问，再正常处理。 */
 const SAFE_COMMAND_PATTERN = /^\s*\/(?:new|status|help|whoami)\b/i;
+/** 中止当前任务的指令：任务执行期间插队处理。 */
+const STOP_COMMAND_PATTERN = /^\s*\/(?:stop|cancel|abort)\s*$/i;
 
 /**
  * 把推推入站消息转发给 Harness agent，并把回答发回推推。
@@ -57,7 +81,11 @@ export class TuituiHarnessBridge {
   #questions;
   #ackEmoji;
   #botId;
+  #progressEnabled;
+  #progressIntervalMs;
   #queues = new Map();
+  /** 正在执行的任务：conversationKey -> { cancel, startedAt }。 */
+  #running = new Map();
 
   constructor({
     bot,
@@ -75,6 +103,8 @@ export class TuituiHarnessBridge {
     questions = null,
     ackEmoji = '收到',
     botId = '',
+    progressEnabled = true,
+    progressIntervalMs = DEFAULT_PROGRESS_INTERVAL_MS,
   }) {
     if (!bot || typeof bot.sendText !== 'function') throw new TypeError('A bot client is required');
     if (!harness || !state) throw new TypeError('Harness client and state store are required');
@@ -93,6 +123,10 @@ export class TuituiHarnessBridge {
     this.#questions = questions;
     this.#ackEmoji = typeof ackEmoji === 'string' ? ackEmoji.trim() : '';
     this.#botId = cleanText(botId);
+    this.#progressEnabled = progressEnabled !== false;
+    this.#progressIntervalMs = Number.isFinite(progressIntervalMs) && progressIntervalMs > 0
+      ? progressIntervalMs
+      : DEFAULT_PROGRESS_INTERVAL_MS;
   }
 
   get status() {
@@ -105,6 +139,12 @@ export class TuituiHarnessBridge {
     const key = `${kind}:${conversationId}`;
     const full = { ...message, kind, conversationId };
     const text = cleanText(message?.content);
+
+    // 中止指令要能打断正在跑的任务：此时队列正卡在 harness.ask() 上，
+    // 排到队尾等于永远不生效，所以在这里就地处理（仅管理员可用）。
+    if (STOP_COMMAND_PATTERN.test(text) && this.#running.has(key)) {
+      return this.#stopRunning(full, key);
+    }
 
     // 待答问题的回复必须插队处理：此时同一会话的队列正卡在
     // harness.ask() 上等这一刻的回答，排到队尾会死锁。
@@ -134,6 +174,49 @@ export class TuituiHarnessBridge {
 
   async waitForIdle() {
     await Promise.allSettled([...this.#queues.values()]);
+  }
+
+  /**
+   * 处理 `/stop`：取消当前会话正在执行的任务。
+   * 只有管理员可用；成员即便发现任务在跑也不能打断他人工作。
+   */
+  async #stopRunning(message, key) {
+    const messageId = cleanText(message.messageId);
+    const senderId = cleanText(message.senderId);
+    if (!messageId || !senderId || message.senderIsBot === true) return;
+    if (this.#state.hasSeen(messageId)) return;
+
+    const target = message.replyTarget;
+    const security = this.#currentSecurity();
+    const isAdmin = isTuituiAdmin(security, { account: senderId, uid: message.senderUid });
+    const senderLabel = senderDisplayName({
+      senderName: cleanText(message.senderName),
+      senderId,
+      senderUid: message.senderUid,
+    });
+
+    if (!isAdmin) {
+      await this.#deny(target, '「/stop」是管理员专属指令', senderLabel);
+      await this.#state.markSeen(messageId);
+      return;
+    }
+
+    const running = this.#running.get(key);
+    try {
+      await this.#ack(target, message.platformMessageId);
+      const cancelled = await running?.cancel?.();
+      await this.#bot.sendText(
+        target,
+        cancelled === false
+          ? '任务已经结束了，无需中止。'
+          : '🛑 已请求中止当前任务，稍等片刻会收到最终状态。',
+      );
+      await this.#state.markSeen(messageId);
+    } catch (error) {
+      this.#status.lastError = error?.message ?? String(error);
+      this.#logger.error?.('[dsh-tuitui] failed to stop the running task:', error);
+      await this.#state.markSeen(messageId).catch(() => undefined);
+    }
   }
 
   async #process(message) {
@@ -219,6 +302,7 @@ export class TuituiHarnessBridge {
           '推推机器人已连接 DeepSeek Harness。',
           '',
           '直接发送文字即可继续当前会话。',
+          '长任务会返回一张进度卡片，原地刷新显示「执行过程」，不用干等。',
           '机器人需要你确认时，会在这里列出选项：回复序号或文字即可继续（回复 0 跳过）。',
           '/new  开启一个全新会话',
           '/status  检查连接状态',
@@ -226,16 +310,23 @@ export class TuituiHarnessBridge {
           '/help  显示本帮助',
           '',
           isAdmin
-            ? '你是管理员：可执行 /shell <命令> 等操作类指令。'
+            ? '你是管理员：可执行 /shell <命令>、/stop 等操作类指令。'
             : '你是成员（member）：只能问答，无法调用工具、技能或执行任何操作。',
           '管理员指令：',
           '  /shell <命令>  在本机执行 shell 命令（仅管理员）',
+          '  /stop  中止正在执行的任务（仅管理员）',
         ].join('\n'));
         await this.#state.markSeen(messageId);
         return;
       }
       if (command === '/status') {
         await this.#bot.sendText(target, `推推机器人与 DeepSeek Harness 连接正常。\n当前身份：${senderLabel}（${isAdmin ? '管理员' : '成员/member'}）`);
+        await this.#state.markSeen(messageId);
+        return;
+      }
+      // 没有任务在跑时的 /stop：明确告知，避免被当作普通提问丢给模型。
+      if (STOP_COMMAND_PATTERN.test(text)) {
+        await this.#bot.sendText(target, '当前没有正在执行的任务，无需中止。');
         await this.#state.markSeen(messageId);
         return;
       }
@@ -283,6 +374,7 @@ export class TuituiHarnessBridge {
       // 会话可能已被删除/归档：自动重建一次再重试，避免长期失效。
       // （不做逐条存在的探测，避免长会话每次消息都扫描日志。）
       let answer = null;
+      let progress = null;
       for (let attempt = 0; attempt < 2 && answer === null; attempt += 1) {
         let sessionId = this.#state.sessionFor(conversationKey);
         if (!sessionId) {
@@ -298,20 +390,42 @@ export class TuituiHarnessBridge {
           botId: this.#botId,
           send: (replyText) => this.#bot.sendText(target, replyText),
         });
-        try {
-          answer = await this.#harness.ask(sessionId, prompt, {
-            timeoutMs: this.#replyTimeoutMs,
-            // 提问还没答完时不要判定整轮超时：等待时长由 questionRelay 控制。
-            extendWhile: () => this.#questions?.isBusy(sessionId) === true,
+        // 首次尝试时开启进度播报：把工具调用/阶段变化汇成一条可原地更新的
+        // 「执行中」消息，让提问的人能看到任务在动，而不是干等。
+        if (this.#progressEnabled && progress === null) {
+          progress = new TuituiProgressReporter({
+            target,
+            send: (replyTarget, text) => this.#bot.sendText(replyTarget, text),
+            edit: typeof this.#bot.editText === 'function'
+              ? (replyTarget, messageId, text) => this.#bot.editText(replyTarget, messageId, text)
+              : null,
+            intervalMs: this.#progressIntervalMs,
+            logger: this.#logger,
           });
+          await progress.begin();
+        }
+        try {
+          // #running 的键与 #queues 一致：`${kind}:${conversationId}`。
+          answer = await this.#askWithProgress(
+            sessionId,
+            prompt,
+            `${message.kind}:${message.conversationId}`,
+            progress,
+          );
         } catch (error) {
-          if (error?.code !== 'session-not-found' || attempt > 0) throw error;
-          this.#questions?.unbindSession(sessionId);
+          if (error?.code !== 'session-not-found' || attempt > 0) {
+            await progress?.close(this.#terminalState(error));
+            throw error;
+          }          this.#questions?.unbindSession(sessionId);
           await this.#state.clearSession(conversationKey);
         }
       }
 
       // 6) 普通文本回复
+      if (progress) {
+        // 先给进度消息收个尾，再发最终答复，避免「执行中」永远挂着。
+        await progress.close('finished');
+      }
       await this.#bot.sendText(target, answer);
       await this.#state.markSeen(messageId);
       this.#status.messagesReplied += 1;
@@ -321,12 +435,99 @@ export class TuituiHarnessBridge {
       this.#status.lastError = error?.message ?? String(error);
       this.#logger.error?.('[dsh-tuitui] failed to process a message:', error);
       try {
-        await this.#bot.sendText(target, '消息处理失败，请稍后重试。');
+        // 超时/中止时进度消息已经是终态（含可操作提示），不必再补一条，
+        // 否则同一件事会以两条消息重复出现。
+        const state = error?.code === 'tuitui-timeout'
+          ? 'timeout'
+          : (cancelledHint(error) ? 'cancelled' : null);
+        if (state === null) {
+          await this.#bot.sendText(target, '消息处理失败，请稍后重试。');
+        }
         await this.#state.markSeen(messageId);
       } catch (sendError) {
         this.#logger.error?.('[dsh-tuitui] failed to send the safe error reply:', sendError);
       }
     }
+  }
+
+  /**
+   * 把一次提问变成「可观察、可中止」的任务：
+   * - onUpdate 把中间事件喂给进度播报；
+   * - 登记到 #running，供 /stop 取消；
+   * - 超时由这里自己看门狗，超时后真正 cancel 掉 Harness 里的这一轮，
+   *   否则旧的 ask() 只是不再等待，模型那边还在跑并继续占用会话。
+   * @returns {Promise<string>} 最终答复文本。
+   */
+  async #askWithProgress(sessionId, prompt, key, progress) {
+    let cancelled = false;
+    const timeoutMs = this.#replyTimeoutMs;
+    const startedAt = Date.now();
+    let rejectCancelled = null;
+    const cancelPromise = new Promise((_, reject) => {
+      rejectCancelled = reject;
+    });
+    cancelPromise.catch(() => undefined);
+
+    this.#running.set(key, {
+      startedAt,
+      cancel: async () => {
+        if (cancelled) return true;
+        cancelled = true;
+        progress?.push({ type: 'phase' }, '任务已取消');
+        const ok = await this.#cancelSession(sessionId);
+        rejectCancelled(cancelledError());
+        return ok;
+      },
+    });
+
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if (this.#questions?.isBusy(sessionId) === true) return;
+        cancelled = true;
+        progress?.push({ type: 'phase' }, '任务超时');
+        // 先把 Harness 里的一轮真正取消，再让外层感知超时。
+        void this.#cancelSession(sessionId);
+        reject(timeoutError(timeoutMs));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+
+    try {
+      return await Promise.race([
+        this.#harness.ask(sessionId, prompt, {
+          timeoutMs: Number.MAX_SAFE_INTEGER,
+          // 进度事件：工具调用、阶段变化等。
+          onUpdate: (update) => progress?.push(update),
+          // 提问还没答完时不要判定整轮超时：等待时长由 questionRelay 控制。
+          extendWhile: () => this.#questions?.isBusy(sessionId) === true,
+        }),
+        timeoutPromise,
+        cancelPromise,
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (this.#running.get(key)?.startedAt === startedAt) this.#running.delete(key);
+    }
+  }
+
+  /** 取消 Harness 会话里正在进行的一轮；不支持取消时返回 false。 */
+  async #cancelSession(sessionId) {
+    try {
+      if (typeof this.#harness.cancel !== 'function') return false;
+      await this.#harness.cancel(sessionId);
+      return true;
+    } catch (error) {
+      this.#logger.warn?.('[dsh-tuitui] failed to cancel the harness session turn:', error?.message ?? error);
+      return false;
+    }
+  }
+
+  /** 把错误映射成进度消息的终态。 */
+  #terminalState(error) {
+    if (error?.code === 'tuitui-timeout') return 'timeout';
+    if (cancelledHint(error)) return 'cancelled';
+    return 'failed';
   }
 
   /** 逐条消息实时读取最新安全策略，读取失败时退回默认策略。 */
