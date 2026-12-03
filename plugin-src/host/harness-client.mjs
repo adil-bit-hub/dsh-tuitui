@@ -83,23 +83,56 @@ export function describeToolArguments(name, rawArguments) {
     }
     return '';
   };
-  if (name === 'bash' || name === 'shell') return clip(pick('command', 'cmd', 'script'), 40);
+  if (name === 'bash' || name === 'shell') {
+    return clip(condenseCommand(pick('command', 'cmd', 'script')), 46);
+  }
   if (name === 'web_fetch') {
     const url = pick('url');
     try {
       const parsed = new URL(url);
-      return clip(`${parsed.host}${parsed.pathname}`, 40);
+      const path = parsed.pathname === '/' ? '' : parsed.pathname;
+      return clip(`${parsed.host}${path}`, 46);
     } catch {
-      return clip(url, 40);
+      return clip(url, 46);
     }
   }
   if (name === 'read' || name === 'write' || name === 'edit') {
-    return clip(basename(pick('file_path', 'path', 'filename')), 40);
+    // 只显示文件名：完整路径在卡片里既占地方又没有信息量。
+    return clip(basename(pick('file_path', 'path', 'filename')), 46);
   }
-  if (name === 'glob' || name === 'grep') return clip(pick('pattern'), 40);
-  if (name === 'web_search') return clip(pick('query', 'queries'), 40);
-  if (name === 'task' || name === 'subagent') return clip(pick('description', 'prompt'), 40);
-  return clip(pick('description', 'query', 'path', 'url', 'command'), 40);
+  if (name === 'glob' || name === 'grep') return clip(pick('pattern'), 46);
+  if (name === 'web_search') return clip(pick('query', 'queries'), 46);
+  if (name === 'task' || name === 'subagent') return clip(pick('description', 'prompt'), 46);
+  return clip(pick('description', 'query', 'path', 'url', 'command'), 46);
+}
+
+/**
+ * 把一条 shell 命令压成「看得出在做什么」的短片段。
+ *
+ * 例：
+ *   cd /home/ubuntu/.dsh/profiles/web/node_modules/x && git log    → git log
+ *   systemctl --user is-active dsh-web.service                     → systemctl is-active dsh-web.service
+ *   cd /tmp && node e2e.mjs                                        → node e2e.mjs
+ * 纯 cd 的命令保留最后一个目录名，避免变成空白。
+ */
+export function condenseCommand(raw) {
+  let command = typeof raw === 'string' ? raw.trim() : '';
+  if (!command) return '';
+  // 换行命令只看最后一行；&& / ; 串联只看最后一段真正干活的部分。
+  command = command.split(/\n/).filter((line) => line.trim()).pop() ?? command;
+  const segments = command.split(/&&|;|\|\|/).map((part) => part.trim()).filter(Boolean);
+  const meaningful = segments.filter((part) => !/^cd\s/i.test(part));
+  // 整条命令只有 cd 时，退一步显示「进入 <目录名>」这类有意义的说法。
+  if (meaningful.length === 0) {
+    const target = (segments.at(-1) ?? command).replace(/^cd\s+/i, '').trim();
+    return target ? `进入 ${basename(target)}` : '';
+  }
+  const picked = meaningful.at(-1) ?? command;
+  // 去掉 --user / -u 之类的噪声开关后，保留主干。
+  return picked
+    .replace(/\s--user\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /** 把一次工具结果压成一句摘要，例如「→ 12 行」「→ 失败」。 */
@@ -118,7 +151,9 @@ export function summarizeToolResult(data) {
   if (!text) return '完成';
   const lines = text.split('\n').filter((line) => line.trim()).length;
   if (lines > 1) return `${lines} 行输出`;
-  return clip(text, 28);
+  // 单行结果取首个非空片段，避免把长字符串塞进卡片。
+  const firstLine = text.split('\n').find((line) => line.trim()) ?? text;
+  return clip(firstLine.trim(), 24);
 }
 
 /** 跟踪一次提问对应的 turn：从 user/message 的 source.rpcId 定位，直到 turn/end。 */

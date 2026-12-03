@@ -148,7 +148,7 @@ test('一张卡片原地刷新：⟳ 处理中 → ✓ 已完成，含执行过�
   const done = edits.at(-1);
   // 同一张卡片（同一个 messageId），全程没有发出第二条消息。
   assert.equal(done.messageId, 'msg-1');
-  assert.match(done.text, /✓ 已完成 AI 任务/);
+  assert.match(done.text, /✅ 已完成 AI 任务/);
   assert.equal(sends.length, 1);
 });
 
@@ -205,16 +205,21 @@ test('卡片模式：标题带原问题，步骤带结果摘要，页脚随状�
   await new Promise((resolve) => setTimeout(resolve, 20));
 
   const running = edits.at(-1)?.card ?? cards.at(-1);
-  assert.match(running.body.title, /⟳ 处理中 AI 任务：帮我调研这个项目/);
-  assert.match(running.body.content, /· 执行命令 · npm test → 24 行输出/);
-  assert.match(running.body.content, /→ 正在思考下一步/);
-  assert.match(running.footer[0].text, /任务执行中，稍候自动刷新此卡片/);
+  // 头部彩色条显示任务主题
+  assert.match(running.head.text, /AI 任务 · 帮我调研这个项目/);
+  assert.match(running.head.bgcolor, /^[0-9A-F]{6}$/);
+  // 标题是状态与用时
+  assert.match(running.body.title, /⟳ 处理中 · 已用时/);
+  // 步骤带完成标记与结果摘要
+  assert.match(running.body.content, /✓ 执行命令 · npm test　→ 24 行输出/);
+  assert.match(running.body.content, /正在思考下一步/);
+  assert.match(running.footer.map((f) => f.text).join(' '), /卡片会自动刷新/);
 
   await reporter.close('finished');
   const done = edits.at(-1);
   assert.equal(done.messageId, 'card-1');
-  assert.match(done.card.body.title, /✓ 已完成 AI 任务/);
-  assert.match(done.card.footer[0].text, /任务已完成/);
+  assert.match(done.card.body.title, /✅ 已完成/);
+  assert.match(done.card.footer[0].text, /总用时/);
   // 只有首条是 sendCard，其余都是原地改写。
   assert.equal(cards.length, 1);
 });
@@ -226,7 +231,7 @@ test('close 把消息改为终态并停止后续更新', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   await reporter.close('timeout');
   assert.match(edits.at(-1).text, /已超时/);
-  assert.match(edits.at(-1).text, /总用时/);
+  assert.match(edits.at(-1).text, /已用时/);
   const before = edits.length;
   reporter.push({ type: 'tool', name: 'late' });
   await reporter.close('failed');
@@ -409,7 +414,7 @@ test('任务执行期间展示进度，结束后播报完成并发最终答复',
   assert.match(bot.sent[0].text, /⟳ 处理中/);
   assert.match(bot.sent.at(-1).text, /最终答复/);
   // 收尾是原地改写，不额外发消息。
-  assert.ok(bot.edits.some((entry) => /✓ 已完成/.test(entry.text)));
+  assert.ok(bot.edits.some((entry) => /✅ 已完成/.test(entry.text)));
   assert.equal(bot.edits.at(-1).messageId, 'mid-1');
   assert.equal(harness.cancels.length, 0);
 });

@@ -30,13 +30,19 @@ const MAX_QUESTION_CHARS = 40;
  * icon+short 出现在标题与页脚，foot 是终态说明。
  */
 const HEADER_LABELS = Object.freeze({
-  start: { icon: '⟳', short: '处理中', foot: '任务已开始', color: '3873FA' },
-  running: { icon: '⟳', short: '处理中', foot: '任务执行中', color: '3873FA' },
-  finished: { icon: '✓', short: '已完成', foot: '任务已完成', color: '34A853' },
-  failed: { icon: '⚠️', short: '执行出错', foot: '任务出错', color: 'EA4335' },
-  cancelled: { icon: '⛔', short: '已中止', foot: '任务已中止', color: '9AA0A6' },
-  timeout: { icon: '⏱️', short: '已超时', foot: '任务超时', color: 'EA8600' },
+  start: { icon: '⟳', short: '处理中', bgcolor: '3873FA', color: '3873FA' },
+  running: { icon: '⟳', short: '处理中', bgcolor: '3873FA', color: '3873FA' },
+  finished: { icon: '✅', short: '已完成', bgcolor: '2E9E5B', color: '2E9E5B' },
+  failed: { icon: '⚠️', short: '执行出错', bgcolor: 'D93025', color: 'D93025' },
+  cancelled: { icon: '⛔', short: '已中止', bgcolor: '5F6368', color: '5F6368' },
+  timeout: { icon: '⏱️', short: '已超时', bgcolor: 'E8710A', color: 'E8710A' },
 });
+
+/** 每个步骤的状态标记：有结果=完成，无结果=进行中。 */
+function statusMark(step) {
+  if (!step?.result) return '·';
+  return step.error ? '✗' : '✓';
+}
 
 function cleanText(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -101,6 +107,14 @@ const TOOL_LABELS = new Map([
   ['todo_write', '更新任务清单'],
   ['present', '整理产物'],
   ['ask_user_question', '等待你确认'],
+  ['job_output', '查看后台任务'],
+  ['job_list', '列出后台任务'],
+  ['job_kill', '停止后台任务'],
+  ['ssh_exec', '远程执行'],
+  ['web_search', '联网搜索'],
+  ['skill', '加载技能'],
+  ['subagent', '委派子任务'],
+  ['subagent_fork', '委派子任务'],
 ]);
 
 /** 把工具名翻成中文动作。 */
@@ -239,39 +253,51 @@ export class TuituiProgressReporter {
     const elapsed = formatDuration(this.#now() - this.#startedAt);
     const head = HEADER_LABELS[state] ?? HEADER_LABELS.running;
     const question = clipQuestion(this.#question);
-    const title = `${head.icon} ${head.short} AI 任务${question ? `：${question}` : ''} · ${elapsed}`;
+    const running = state === 'running' || state === 'start';
+    const title = `${head.icon} ${head.short} · 已用时 ${elapsed}`;
 
     // 只展示最近若干步；太长的历史对「看进度」没有帮助。
     const steps = this.#steps.slice(-MAX_STEPS);
     const omitted = Math.max(0, this.#steps.length - steps.length);
     const lines = [];
-    if (omitted > 0) lines.push(`…前面还有 ${omitted} 步`);
+    if (omitted > 0) lines.push(`（前面还有 ${omitted} 步）`);
     for (const step of steps) {
-      lines.push(step.result ? `· ${step.text} → ${step.result}` : `· ${step.text}`);
+      const mark = statusMark(step);
+      lines.push(step.result ? `${mark} ${step.text}　→ ${step.result}` : `${mark} ${step.text}`);
     }
-    if (state === 'running' || state === 'start') {
-      lines.push('→ 正在思考下一步…');
-    }
+    if (running) lines.push('');
+    if (running) lines.push('⏳ 正在思考下一步…');
 
-    // 页脚：运行中说明会自动刷新；终态说明结果。
-    const footText = state === 'running' || state === 'start'
-      ? `${head.icon} ${head.short} 任务执行中，稍候自动刷新此卡片`
-      : `${head.icon} ${head.short} ${head.foot} · 总用时 ${elapsed}`;
+    // 头部彩色条：把「这是什么任务」放在最显眼的位置。
+    const cardHead = {
+      text: question ? `AI 任务 · ${question}` : 'AI 任务',
+      bgcolor: head.bgcolor,
+      tcolor: 'FFFFFF',
+    };
 
     const card = {
+      head: cardHead,
       body: {
         title,
-        content: lines.join('\n'),
+        content: lines.join('\n').trim(),
       },
-      footer: [{ text: footText, color: head.color }],
-      summary: title,
+      footer: [],
+      summary: `${head.short} · ${elapsed}`,
     };
-    if (this.#onCancel && (state === 'running' || state === 'start')) {
-      card.footer.push({ text: '回复 /stop 可中止', color: '999999' });
+    if (running) {
+      // 运行中：明确告诉用户会自动刷新，并提示可中止。
+      card.footer.push({ text: '🔄 任务执行中，卡片会自动刷新', color: '888888' });
+      if (this.#onCancel) card.footer.push({ text: '发送 /stop 可中止', color: '888888' });
+    } else {
+      card.footer.push({ text: `总用时 ${elapsed}`, color: head.color });
     }
 
     // 纯文本降级形态（不支持卡片时使用）。
-    const text = [title, lines.join('\n'), footText].filter(Boolean).join('\n');
+    const text = [
+      `${head.icon} ${head.short} AI 任务${question ? `：${question}` : ''}`,
+      card.body.content,
+      `已用时 ${elapsed}`,
+    ].filter(Boolean).join('\n');
     return { card, text };
   }
 
@@ -299,7 +325,10 @@ export class TuituiProgressReporter {
     if (described.type === 'result') {
       // 结果摘要补到最近一次未收尾的步骤上，形成「· 执行命令 · npm test → 24 行输出」。
       const last = this.#steps.at(-1);
-      if (last && !last.result) last.result = described.text;
+      if (last && !last.result) {
+        last.result = clip(described.text, 30);
+        last.error = update?.error === true;
+      }
     } else if (described.type === 'note') {
       // 模型的中间文字并入最近一步，避免卡片被长段落撑爆。
       const last = this.#steps.at(-1);
