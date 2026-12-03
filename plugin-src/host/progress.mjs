@@ -19,20 +19,23 @@
 /** 默认节流间隔：两次进度刷新之间的最小间隔。 */
 export const DEFAULT_PROGRESS_INTERVAL_MS = 5_000;
 
-/** 进度消息里最多保留几条最近的工具记录。 */
-const MAX_TOOL_ENTRIES = 3;
+/** 卡片里最多展示几条最近步骤（太长的历史对「看进度」没帮助）。 */
+const MAX_STEPS = 6;
+
+/** 卡片标题里原问题的截断长度。 */
+const MAX_QUESTION_CHARS = 40;
 
 /**
- * 卡片首行文案：同一张卡片原地刷新时只换这一行，
- * 视觉上对应飞书任务进度卡的 ⟳ 处理中 → ✓ 完成。
+ * 卡片状态文案：同一张卡片原地刷新只换这几处。
+ * icon+short 出现在标题与页脚，foot 是终态说明。
  */
 const HEADER_LABELS = Object.freeze({
-  start: '⟳ 已接单，正在处理',
-  running: '⟳ 处理中',
-  finished: '✓ 已完成',
-  failed: '⚠️ 执行出错',
-  cancelled: '⛔ 已中止',
-  timeout: '⏱️ 已超时',
+  start: { icon: '⟳', short: '处理中', foot: '任务已开始', color: '3873FA' },
+  running: { icon: '⟳', short: '处理中', foot: '任务执行中', color: '3873FA' },
+  finished: { icon: '✓', short: '已完成', foot: '任务已完成', color: '34A853' },
+  failed: { icon: '⚠️', short: '执行出错', foot: '任务出错', color: 'EA4335' },
+  cancelled: { icon: '⛔', short: '已中止', foot: '任务已中止', color: '9AA0A6' },
+  timeout: { icon: '⏱️', short: '已超时', foot: '任务超时', color: 'EA8600' },
 });
 
 function cleanText(value) {
@@ -54,6 +57,20 @@ function extractMessageId(sent) {
   return '';
 }
 
+/** 截断到指定长度，超出用省略号。 */
+function clip(text, max) {
+  const value = cleanText(text);
+  if (!value) return '';
+  return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
+}
+
+/** 把原问题压成一行短标题：去换行、截断。 */
+function clipQuestion(question) {
+  const flat = cleanText(question).replace(/\s+/g, ' ');
+  if (!flat) return '';
+  return flat.length <= MAX_QUESTION_CHARS ? flat : `${flat.slice(0, MAX_QUESTION_CHARS - 1)}…`;
+}
+
 /** 把毫秒格式化成「1m23s」「45s」这样的短时长。 */
 export function formatDuration(ms) {
   const total = Math.max(0, Math.round(ms / 1_000));
@@ -66,27 +83,60 @@ export function formatDuration(ms) {
 }
 
 /**
- * 把一次进度事件归一成「人话」。
- * @param {{ type: string, name?: string, text?: string }} update - tracker 产出的更新。
- * @param {string} phase - 当前阶段（阶段事件用）。
- * @returns {{ label: string, detail: string } | null}
+ * 工具名 → 中文动作，让步骤读起来像人话。
+ * 未收录的工具直接用原名。
+ */
+const TOOL_LABELS = new Map([
+  ['bash', '执行命令'],
+  ['shell', '执行命令'],
+  ['read', '读取文件'],
+  ['write', '写入文件'],
+  ['edit', '修改文件'],
+  ['glob', '查找文件'],
+  ['grep', '搜索内容'],
+  ['web_fetch', '抓取网页'],
+  ['web_search', '联网搜索'],
+  ['task', '子任务'],
+  ['subagent', '子任务'],
+  ['todo_write', '更新任务清单'],
+  ['present', '整理产物'],
+  ['ask_user_question', '等待你确认'],
+]);
+
+/** 把工具名翻成中文动作。 */
+export function toolLabel(name) {
+  const key = cleanText(name);
+  if (!key) return '工具';
+  return TOOL_LABELS.get(key) ?? key;
+}
+
+/**
+ * 把一次进度事件归一成「人话」步骤。
+ * 输出形如：
+ *   { type: 'step', text: '执行命令 · npm test', done: false }
+ * @param {{ type: string, name?: string, detail?: string, text?: string, error?: boolean }} update
+ * @param {string} phase
+ * @returns {{ type: string, text: string, done: boolean } | null}
  */
 export function describeUpdate(update, phase = '') {
   const type = cleanText(update?.type);
   const name = cleanText(update?.name);
+  const detail = cleanText(update?.detail);
   const text = cleanText(update?.text);
+
   if (type === 'tool' && name) {
-    return { label: `调用工具 ${name}`, detail: name };
+    const label = toolLabel(name);
+    return { type: 'step', text: detail ? `${label} · ${detail}` : label, done: false };
+  }
+  if (type === 'tool-done') {
+    // 结果摘要单独返回：调用方会把它补到上一条步骤后面。
+    return { type: 'result', text: detail || (update?.error ? '失败' : '完成'), done: true };
   }
   if (type === 'phase' && (phase || text)) {
-    return { label: `阶段：${phase || text}`, detail: phase || text };
-  }
-  if (type === 'tool-done' && (name || text)) {
-    return { label: name ? `${name} 执行完成` : text, detail: name || text };
+    return { type: 'step', text: phase || text, done: false };
   }
   if (type === 'text' && text) {
-    // 模型中间产出的文字：截断后作为「最近动态」。
-    return { label: '正在整理结果', detail: text.slice(0, 80) };
+    return { type: 'note', text, done: false };
   }
   return null;
 }
@@ -105,6 +155,9 @@ export class TuituiProgressReporter {
   #target;
   #send;
   #edit;
+  #sendCard;
+  #editCard;
+  #question;
   #intervalMs;
   #now;
   #setTimer;
@@ -116,7 +169,8 @@ export class TuituiProgressReporter {
   #startedAt = 0;
   #lastSentAt = 0;
   #lastRendered = '';
-  #entries = [];
+  /** 步骤列表：[{ text, result }]，result 为工具产出摘要。 */
+  #steps = [];
   #pending = null;
   #timer = null;
   #flushing = null;
@@ -126,11 +180,16 @@ export class TuituiProgressReporter {
   #sentOnce = false;
   /** 一旦确认无法原地刷新就整体静默，避免连续发新消息刷屏。 */
   #suppressed = false;
+  /** 是否用交互式卡片（发送失败会自动降级为纯文本）。 */
+  #cardMode = false;
 
   constructor({
     target,
     send,
     edit = null,
+    sendCard = null,
+    editCard = null,
+    question = '',
     intervalMs = DEFAULT_PROGRESS_INTERVAL_MS,
     now = () => Date.now(),
     setTimer = (fn, ms) => setTimeout(fn, ms),
@@ -142,6 +201,10 @@ export class TuituiProgressReporter {
     this.#target = target;
     this.#send = send;
     this.#edit = typeof edit === 'function' ? edit : null;
+    this.#sendCard = typeof sendCard === 'function' ? sendCard : null;
+    this.#editCard = typeof editCard === 'function' ? editCard : null;
+    this.#question = cleanText(question);
+    this.#cardMode = Boolean(this.#sendCard) && Boolean(this.#editCard);
     this.#intervalMs = Number.isFinite(intervalMs) && intervalMs > 0
       ? intervalMs
       : DEFAULT_PROGRESS_INTERVAL_MS;
@@ -154,39 +217,62 @@ export class TuituiProgressReporter {
 
   /** 是否支持原地更新（不支持的实现会改为发新消息）。 */
   get editable() {
-    return Boolean(this.#messageId) && Boolean(this.#edit) && !this.#lostEdit;
+    const canEdit = this.#cardMode ? Boolean(this.#editCard) : Boolean(this.#edit);
+    return Boolean(this.#messageId) && canEdit && !this.#lostEdit;
   }
 
   /**
-   * 渲染进度卡片：标题行（状态 + 用时）+「执行过程」步骤列表。
-   * 状态在所有阶段复用同一行，因此整张卡片可以稳定地原地刷新：
-   *   ⟳ 处理中  →  ✓ 已完成 / ⚠️ 出错 / ⛔ 已中止 / ⏱️ 超时
+   * 渲染进度卡片。样式对齐常见的「AI 任务卡」：
+   *
+   *   ⟳ 处理中 AI 任务：<原问题> · 12s
+   *   ────────────────────────────
+   *   · 执行命令 · npm test → 24 行输出
+   *   · 读取文件 · report.md → 完成
+   *   → 正在思考下一步…
+   *   ────────────────────────────
+   *   ⟳ 处理中 任务执行中，稍候自动刷新此卡片
+   *
    * @param {'start'|'running'|'finished'|'failed'|'cancelled'|'timeout'} state
+   * @returns {{ card: object, text: string }} 卡片结构与纯文本降级形态
    */
   render(state = 'running') {
     const elapsed = formatDuration(this.#now() - this.#startedAt);
-    const header = HEADER_LABELS[state] ?? HEADER_LABELS.running;
-    const time = state === 'start' || state === 'running' || state === 'timeout'
-      ? `已用时 ${elapsed}`
-      : `总用时 ${elapsed}`;
-    const lines = [`${header}　${time}`];
+    const head = HEADER_LABELS[state] ?? HEADER_LABELS.running;
+    const question = clipQuestion(this.#question);
+    const title = `${head.icon} ${head.short} AI 任务${question ? `：${question}` : ''} · ${elapsed}`;
 
-    // 「执行过程」：最近的关键步骤，最新的排在最下面；超过上限时标注省略数。
-    const steps = this.#entries.slice(-MAX_TOOL_ENTRIES);
-    const omitted = Math.max(0, this.#entries.length - steps.length);
-    if (steps.length > 0) {
-      lines.push('执行过程：');
-      if (omitted > 0) lines.push(`- …前面还有 ${omitted} 步`);
-      for (const step of steps) lines.push(`- ${step}`);
+    // 只展示最近若干步；太长的历史对「看进度」没有帮助。
+    const steps = this.#steps.slice(-MAX_STEPS);
+    const omitted = Math.max(0, this.#steps.length - steps.length);
+    const lines = [];
+    if (omitted > 0) lines.push(`…前面还有 ${omitted} 步`);
+    for (const step of steps) {
+      lines.push(step.result ? `· ${step.text} → ${step.result}` : `· ${step.text}`);
+    }
+    if (state === 'running' || state === 'start') {
+      lines.push('→ 正在思考下一步…');
     }
 
-    if (state === 'running' && this.#onCancel) {
-      lines.push('');
-      lines.push('回复 /stop 可中止本次任务');
+    // 页脚：运行中说明会自动刷新；终态说明结果。
+    const footText = state === 'running' || state === 'start'
+      ? `${head.icon} ${head.short} 任务执行中，稍候自动刷新此卡片`
+      : `${head.icon} ${head.short} ${head.foot} · 总用时 ${elapsed}`;
+
+    const card = {
+      body: {
+        title,
+        content: lines.join('\n'),
+      },
+      footer: [{ text: footText, color: head.color }],
+      summary: title,
+    };
+    if (this.#onCancel && (state === 'running' || state === 'start')) {
+      card.footer.push({ text: '回复 /stop 可中止', color: '999999' });
     }
-    if (state === 'cancelled') lines.push('发送新消息即可继续。');
-    if (state === 'timeout') lines.push('可以把任务拆小一点再试。');
-    return lines.join('\n');
+
+    // 纯文本降级形态（不支持卡片时使用）。
+    const text = [title, lines.join('\n'), footText].filter(Boolean).join('\n');
+    return { card, text };
   }
 
   /**
@@ -210,9 +296,20 @@ export class TuituiProgressReporter {
     if (this.#closed || this.#suppressed) return;
     const described = describeUpdate(update, phase);
     if (!described) return;
-    const label = cleanText(described.label);
-    if (label && this.#entries.at(-1) !== label) this.#entries.push(label);
-    if (this.#entries.length > 50) this.#entries = this.#entries.slice(-50);
+    if (described.type === 'result') {
+      // 结果摘要补到最近一次未收尾的步骤上，形成「· 执行命令 · npm test → 24 行输出」。
+      const last = this.#steps.at(-1);
+      if (last && !last.result) last.result = described.text;
+    } else if (described.type === 'note') {
+      // 模型的中间文字并入最近一步，避免卡片被长段落撑爆。
+      const last = this.#steps.at(-1);
+      const note = cleanText(described.text);
+      if (last && note) last.result = last.result || clip(note, 36);
+    } else {
+      const label = cleanText(described.text);
+      if (label && this.#steps.at(-1)?.text !== label) this.#steps.push({ text: label, result: '' });
+    }
+    if (this.#steps.length > 200) this.#steps = this.#steps.slice(-200);
     // 首张卡片立刻发，让用户马上有反馈；之后按节流刷新。
     if (!this.#sentOnce) {
       this.#pending = true;
@@ -239,9 +336,9 @@ export class TuituiProgressReporter {
     if (!this.#pending) return;
     this.#pending = null;
     // 在真正写回的时刻才渲染：这样节流窗口内累积的所有步骤都会体现出来。
-    const text = this.render('running');
-    if (text === this.#lastRendered) return;
-    this.#flushing = this.#write(text).finally(() => {
+    const rendered = this.render('running');
+    if (rendered.text === this.#lastRendered) return;
+    this.#flushing = this.#write(rendered).finally(() => {
       this.#flushing = null;
       // 刷新期间又攒了新状态：继续排程，别丢最后一次。
       if (this.#pending && !this.#closed) this.#schedule();
@@ -258,10 +355,14 @@ export class TuituiProgressReporter {
    * - 一旦发现拿不到 msgid 或改写失败，立刻整体静默（#suppressed），
    *   不再补发任何进度消息——宁可没有进度，也不能连续弹消息。
    */
-  async #write(text) {
+  async #write(rendered) {
+    const text = typeof rendered === 'string' ? rendered : rendered.text;
     this.#lastRendered = text;
     this.#lastSentAt = this.#now();
     if (this.#onCancel) this.#onCancel(text);
+
+    // 优先用交互式卡片（更好看），没有卡片能力时退回纯文本。
+    const useCard = this.#cardMode;
 
     if (this.#sentOnce) {
       if (!this.editable) {
@@ -270,7 +371,11 @@ export class TuituiProgressReporter {
         return;
       }
       try {
-        await this.#edit(this.#target, this.#messageId, text);
+        if (useCard && this.#editCard) {
+          await this.#editCard(this.#target, this.#messageId, rendered.card);
+        } else {
+          await this.#edit(this.#target, this.#messageId, text);
+        }
         return;
       } catch (error) {
         this.#lostEdit = true;
@@ -284,12 +389,28 @@ export class TuituiProgressReporter {
     }
 
     try {
-      const sent = await this.#send(this.#target, text);
+      const sent = useCard && this.#sendCard
+        ? await this.#sendCard(this.#target, rendered.card)
+        : await this.#send(this.#target, text);
       this.#sentOnce = true;
       const messageId = extractMessageId(sent);
       if (messageId) this.#messageId = messageId;
       else this.#suppressed = true; // 拿不到 id 就无法原地刷新，干脆不播报
     } catch (error) {
+      // 卡片发送失败：退一次纯文本再试，仍失败则静默。
+      try {
+        if (useCard) {
+          const sent = await this.#send(this.#target, text);
+          this.#sentOnce = true;
+          const messageId = extractMessageId(sent);
+          if (messageId) this.#messageId = messageId;
+          else this.#suppressed = true;
+          this.#cardMode = false;
+          return;
+        }
+      } catch {
+        // 落到下面的静默分支
+      }
       this.#sentOnce = true;
       this.#suppressed = true;
       this.#logger?.debug?.('[dsh-tuitui] failed to send the progress message:', error?.message ?? error);
@@ -312,8 +433,8 @@ export class TuituiProgressReporter {
     if (this.#flushing) await this.#flushing.catch(() => undefined);
     // 没发过卡（任务太快）或已决定静默：不补消息。
     if (!this.#sentOnce || this.#suppressed) return;
-    const text = this.render(state);
-    if (text === this.#lastRendered) return;
-    await this.#write(text);
+    const rendered = this.render(state);
+    if (rendered.text === this.#lastRendered) return;
+    await this.#write(rendered);
   }
 }

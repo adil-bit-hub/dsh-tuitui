@@ -145,6 +145,17 @@ export class TuituiRuntime {
             withoutPush: true,
           })
           : undefined,
+        // 交互式卡片：进度卡的理想形态（标题/正文/页脚排版）。
+        sendCard: typeof client.im.sendInteractive === 'function'
+          ? (target, card) => client.im.sendInteractive({ to: target, interactive: card })
+          : undefined,
+        editCard: typeof client.im.modifyInteractive === 'function'
+          ? (target, messageId, card) => client.im.modifyInteractive({
+            to: target,
+            messageId,
+            interactive: card,
+          })
+          : undefined,
         // 收到用户消息后挂一个「收到」表情；SDK 用 emoji_reaction 修改消息。
         react: (target, messageId, emoji) => client.im
           .emojiReaction({ to: target, messageId, emoji })

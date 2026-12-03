@@ -399,6 +399,14 @@ export class TuituiHarnessBridge {
             edit: typeof this.#bot.editText === 'function'
               ? (replyTarget, messageId, text) => this.#bot.editText(replyTarget, messageId, text)
               : null,
+            // 卡片形态优先：标题带原问题、步骤带结果摘要、页脚显示刷新状态。
+            sendCard: typeof this.#bot.sendCard === 'function'
+              ? (replyTarget, card) => this.#bot.sendCard(replyTarget, card)
+              : null,
+            editCard: typeof this.#bot.editCard === 'function'
+              ? (replyTarget, messageId, card) => this.#bot.editCard(replyTarget, messageId, card)
+              : null,
+            question: text,
             intervalMs: this.#progressIntervalMs,
             logger: this.#logger,
           });

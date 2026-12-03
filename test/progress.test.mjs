@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   describeUpdate,
   formatDuration,
+  toolLabel,
   TuituiProgressReporter,
 } from '../plugin-src/host/progress.mjs';
 import { TuituiHarnessBridge } from '../plugin-src/host/bridge.mjs';
@@ -68,15 +69,24 @@ test('formatDuration 覆盖秒/分/时', () => {
 });
 
 test('describeUpdate 把工具与阶段事件转成人话', () => {
-  assert.deepEqual(describeUpdate({ type: 'tool', name: 'bash' }), {
-    label: '调用工具 bash',
-    detail: 'bash',
+  assert.deepEqual(describeUpdate({ type: 'tool', name: 'bash', detail: 'npm test' }), {
+    type: 'step',
+    text: '执行命令 · npm test',
+    done: false,
+  });
+  assert.deepEqual(describeUpdate({ type: 'tool-done', detail: '24 行输出' }), {
+    type: 'result',
+    text: '24 行输出',
+    done: true,
   });
   assert.deepEqual(describeUpdate({ type: 'phase', text: '压缩上下文' }), {
-    label: '阶段：压缩上下文',
-    detail: '压缩上下文',
+    type: 'step',
+    text: '压缩上下文',
+    done: false,
   });
   assert.equal(describeUpdate({ type: 'unknown' }), null);
+  // 未收录的工具保留原名，不会变成「工具」
+  assert.equal(toolLabel('my_custom_tool'), 'my_custom_tool');
 });
 
 test('begin 不抢发消息，首次进度事件才发卡', async () => {
@@ -104,7 +114,7 @@ test('进度刷新是原地更新，不新增消息', async () => {
   assert.equal(edits.length, 1);
   assert.equal(edits[0].messageId, 'msg-1');
   assert.match(edits[0].text, /⟳ 处理中/);
-  assert.match(edits[0].text, /read/);
+  assert.match(edits[0].text, /读取文件/);
 });
 
 test('节流：间隔内的多次更新只写回一次', async () => {
@@ -130,16 +140,15 @@ test('一张卡片原地刷新：⟳ 处理中 → ✓ 已完成，含执行过�
   advance(5_000);
   await tick();
   const running = edits.at(-1) ?? { messageId: 'msg-1', text: sends.at(-1) };
-  assert.match(running.text, /^⟳ 处理中/);
-  assert.match(running.text, /执行过程：/);
-  assert.match(running.text, /- 调用工具 bash/);
+  assert.match(running.text, /⟳ 处理中 AI 任务/);
+  assert.match(running.text, /· 读取文件/);
+  assert.match(running.text, /· 执行命令/);
 
   await reporter.close('finished');
   const done = edits.at(-1);
   // 同一张卡片（同一个 messageId），全程没有发出第二条消息。
   assert.equal(done.messageId, 'msg-1');
-  assert.match(done.text, /^✓ 已完成/);
-  assert.match(done.text, /执行过程：/);
+  assert.match(done.text, /✓ 已完成 AI 任务/);
   assert.equal(sends.length, 1);
 });
 
@@ -170,6 +179,46 @@ test('发送响应是 msgids 数组时也能原地刷新（回归）', async () 
   assert.equal(sends.length, 1);
 });
 
+test('卡片模式：标题带原问题，步骤带结果摘要，页脚随状态刷新', async () => {
+  const cards = [];
+  const edits = [];
+  const reporter = new TuituiProgressReporter({
+    target: {},
+    send: async () => ({}),
+    edit: async () => ({}),
+    sendCard: async (_t, card) => {
+      cards.push(card);
+      return { msgid: 'card-1' };
+    },
+    editCard: async (_t, messageId, card) => {
+      edits.push({ messageId, card });
+      return { errcode: 0 };
+    },
+    question: '帮我调研这个项目：https://github.com/deepseek-ai/deepseek-harness',
+    intervalMs: 1,
+    logger: quietLogger,
+  });
+  await reporter.begin();
+  reporter.push({ type: 'tool', name: 'bash', detail: 'npm test' });
+  reporter.push({ type: 'tool-done', detail: '24 行输出' });
+  reporter.push({ type: 'tool', name: 'read', detail: 'report.md' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const running = edits.at(-1)?.card ?? cards.at(-1);
+  assert.match(running.body.title, /⟳ 处理中 AI 任务：帮我调研这个项目/);
+  assert.match(running.body.content, /· 执行命令 · npm test → 24 行输出/);
+  assert.match(running.body.content, /→ 正在思考下一步/);
+  assert.match(running.footer[0].text, /任务执行中，稍候自动刷新此卡片/);
+
+  await reporter.close('finished');
+  const done = edits.at(-1);
+  assert.equal(done.messageId, 'card-1');
+  assert.match(done.card.body.title, /✓ 已完成 AI 任务/);
+  assert.match(done.card.footer[0].text, /任务已完成/);
+  // 只有首条是 sendCard，其余都是原地改写。
+  assert.equal(cards.length, 1);
+});
+
 test('close 把消息改为终态并停止后续更新', async () => {
   const { reporter, edits } = makeReporter();
   await reporter.begin();
@@ -177,7 +226,7 @@ test('close 把消息改为终态并停止后续更新', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   await reporter.close('timeout');
   assert.match(edits.at(-1).text, /已超时/);
-  assert.match(edits.at(-1).text, /拆小/);
+  assert.match(edits.at(-1).text, /总用时/);
   const before = edits.length;
   reporter.push({ type: 'tool', name: 'late' });
   await reporter.close('failed');

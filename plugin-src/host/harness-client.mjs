@@ -29,6 +29,98 @@ function assistantMessageText(event) {
     .trim();
 }
 
+/** 工具名 → 中文动作，让进度卡读起来像人话。 */
+const TOOL_LABELS = new Map([
+  ['bash', '执行命令'],
+  ['shell', '执行命令'],
+  ['read', '读取文件'],
+  ['write', '写入文件'],
+  ['edit', '修改文件'],
+  ['glob', '查找文件'],
+  ['grep', '搜索内容'],
+  ['web_fetch', '抓取网页'],
+  ['web_search', '联网搜索'],
+  ['task', '子任务'],
+  ['subagent', '子任务'],
+  ['todo_write', '更新任务清单'],
+  ['present', '整理产物'],
+]);
+
+/** 截断到指定长度，超出用省略号，避免卡片被长参数撑爆。 */
+function clip(text, max) {
+  const value = typeof text === 'string' ? text.trim() : '';
+  if (!value) return '';
+  return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
+}
+
+function basename(path) {
+  const value = typeof path === 'string' ? path.trim() : '';
+  if (!value) return '';
+  const parts = value.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? value;
+}
+
+/**
+ * 从工具的原始参数里提炼一个小尾巴，例如
+ * `执行命令` → `执行命令 · npm test`、`抓取网页` → `抓取网页 · example.com/path`。
+ */
+export function describeToolArguments(name, rawArguments) {
+  let args = null;
+  if (typeof rawArguments === 'string' && rawArguments.trim()) {
+    try {
+      args = JSON.parse(rawArguments);
+    } catch {
+      args = null;
+    }
+  } else if (rawArguments && typeof rawArguments === 'object') {
+    args = rawArguments;
+  }
+  if (!args || typeof args !== 'object') return '';
+  const pick = (...keys) => {
+    for (const key of keys) {
+      const value = args[key];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+    return '';
+  };
+  if (name === 'bash' || name === 'shell') return clip(pick('command', 'cmd', 'script'), 40);
+  if (name === 'web_fetch') {
+    const url = pick('url');
+    try {
+      const parsed = new URL(url);
+      return clip(`${parsed.host}${parsed.pathname}`, 40);
+    } catch {
+      return clip(url, 40);
+    }
+  }
+  if (name === 'read' || name === 'write' || name === 'edit') {
+    return clip(basename(pick('file_path', 'path', 'filename')), 40);
+  }
+  if (name === 'glob' || name === 'grep') return clip(pick('pattern'), 40);
+  if (name === 'web_search') return clip(pick('query', 'queries'), 40);
+  if (name === 'task' || name === 'subagent') return clip(pick('description', 'prompt'), 40);
+  return clip(pick('description', 'query', 'path', 'url', 'command'), 40);
+}
+
+/** 把一次工具结果压成一句摘要，例如「→ 12 行」「→ 失败」。 */
+export function summarizeToolResult(data) {
+  const message = data?.message;
+  if (message?.isError === true) {
+    const reason = data?.error?.reason;
+    return reason ? `失败：${clip(reason, 30)}` : '失败';
+  }
+  const parts = Array.isArray(message?.content) ? message.content : [];
+  const text = parts
+    .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+    .map((part) => part.text)
+    .join('\n')
+    .trim();
+  if (!text) return '完成';
+  const lines = text.split('\n').filter((line) => line.trim()).length;
+  if (lines > 1) return `${lines} 行输出`;
+  return clip(text, 28);
+}
+
 /** 跟踪一次提问对应的 turn：从 user/message 的 source.rpcId 定位，直到 turn/end。 */
 export class HarnessReplyTracker {
   #requestId;
@@ -36,6 +128,8 @@ export class HarnessReplyTracker {
   #openTurn = null;
   #targetTurn = null;
   #stepText = new Map();
+  /** callId → 工具名：tool/result 里没有 name，需要回查。 */
+  #toolNames = new Map();
   #latestText = '';
   #finished = false;
   #reason = null;
@@ -97,9 +191,26 @@ export class HarnessReplyTracker {
     }
 
     if (event.type === 'tool/call') {
-      return { type: 'tool', name: event.data?.name ?? event.data?.tool ?? '工具' };
+      const callId = String(event.data?.callId ?? '');
+      const name = String(event.data?.name ?? event.data?.tool ?? '工具');
+      // 记下工具名：tool/result 只有 callId，要靠它还原是哪一步。
+      if (callId) this.#toolNames.set(callId, name);
+      return {
+        type: 'tool',
+        name,
+        detail: describeToolArguments(name, event.data?.arguments),
+      };
     }
-    if (event.type === 'tool/result') return { type: 'tool-done', name: event.data?.name ?? '' };
+    if (event.type === 'tool/result') {
+      const callId = String(event.data?.message?.toolCallId ?? event.data?.callId ?? '');
+      const name = this.#toolNames.get(callId) ?? '';
+      return {
+        type: 'tool-done',
+        name,
+        detail: summarizeToolResult(event.data),
+        error: event.data?.message?.isError === true,
+      };
+    }
     if (event.type === 'user/message') return null;
     // 其余阶段事件（如压缩、计划更新等）作为「阶段变化」播报出去。
     const phaseLabel = PHASE_LABELS.get(event.type);
